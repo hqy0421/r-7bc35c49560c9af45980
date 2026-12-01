@@ -58,3 +58,21 @@ The exchange prints decoded request and response frames. It does not set the hos
 
 Each capture has a versioned file header and length-delimited CRC-protected records. `inspect` reports the last valid record boundary. The library recovery API truncates only a partial tail and never silently skips a checksum failure in a complete record.
 
+## Extension frames and forward-compatible capture
+
+The wire stream is a sequence of length-delimited, CRC32-protected `PCP2` frames. Message kinds 1–6 are the v2 messages every implementation understands; their byte encoding and CRC never change. Future extensions set the high bit of the kind byte (`kind >= 0x80`), which marks them as *explicitly ignorable*.
+
+`wire::decode_stream` walks concatenated frames using each frame's declared length:
+
+- an unknown kind with the high bit set is skipped by length and returned as `Frame::Ignored(RawFrame)`. The full original bytes, including the trailing CRC, are retained so a newer program can re-read the frame without any loss;
+- an unknown kind **without** the high bit, a bad magic, a declared length outside the 512-byte `MAX_FRAME`, or a CRC mismatch on a complete frame fails the whole segment rather than risking desynchronisation;
+- every frame, extension frames included, is CRC-checked before it is accepted or skipped;
+- a frame cut off by the end of the input ends the stream at the last valid boundary and reports `truncated`; no partial frame is persisted.
+
+`TraceWriter::append_wire_stream` captures a stream into v2 `WireFrame` records (event kind 7), one record per frame, holding the exact on-wire bytes and CRC. `replay_wire_bytes` reconstructs the stream verbatim for another `decode_stream` pass. The same high-bit policy applies to future trace record kinds: ignorable unknown records surface as `TraceEvent::Opaque`, while unknown kinds without the bit fail the trace.
+
+```bash
+cargo run --bin phasecompass-lab -- capture-wire stream.bin capture.pccap
+cargo run --bin phasecompass-lab -- replay-wire capture.pccap
+```
+

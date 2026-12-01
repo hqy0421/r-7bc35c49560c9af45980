@@ -1,10 +1,11 @@
 use phasecompass::lab::{run_scenario, write_v1_sample};
-use phasecompass::trace::{inspect, migrate_v1_to_v2, TraceReader};
+use phasecompass::trace::{inspect, migrate_v1_to_v2, replay_wire_bytes, TraceReader, TraceVersion, TraceWriter};
+use phasecompass::wire::decode_stream;
 use phasecompass::SourceId;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("usage:\n  phasecompass-lab <baseline|delay-step|source-failover|sequence-wrap> [--trace FILE]\n  phasecompass-lab make-v1 FILE\n  phasecompass-lab inspect FILE\n  phasecompass-lab replay FILE\n  phasecompass-lab migrate-v1 INPUT OUTPUT SOURCE_HEX EPOCH");
+    eprintln!("usage:\n  phasecompass-lab <baseline|delay-step|source-failover|sequence-wrap> [--trace FILE]\n  phasecompass-lab make-v1 FILE\n  phasecompass-lab inspect FILE\n  phasecompass-lab replay FILE\n  phasecompass-lab capture-wire WIRE_INPUT PCCAP_OUTPUT\n  phasecompass-lab replay-wire PCCAP_INPUT\n  phasecompass-lab migrate-v1 INPUT OUTPUT SOURCE_HEX EPOCH");
 }
 
 fn main() {
@@ -39,6 +40,38 @@ fn run() -> phasecompass::Result<()> {
             let records = reader.read_all()?;
             println!("version={version:?} records={}", records.len());
             for record in records { println!("offset={} event={:?}", record.offset, record.event); }
+        }
+        "capture-wire" => {
+            let input = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));
+            let output = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));
+            let stream = std::fs::read(&input)?;
+            let mut writer = TraceWriter::create(&output, TraceVersion::V2)?;
+            let report = writer.append_wire_stream(&stream)?;
+            writer.flush_durable()?;
+            println!(
+                "captured={} known={} extensions={} valid_bytes={} truncated={} -> {}",
+                report.captured, report.known_frames, report.extension_frames, report.valid_bytes, report.truncated, output.display()
+            );
+        }
+        "replay-wire" => {
+            let path = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));
+            let records = TraceReader::open(&path)?.read_all()?;
+            let bytes = replay_wire_bytes(&records);
+            let parsed = decode_stream(&bytes)?;
+            println!(
+                "wire_records={} known={} extensions={} truncated={}",
+                parsed.frames.len(), parsed.known_messages().count(),
+                parsed.frames.iter().filter(|frame| frame.raw().is_some()).count(),
+                parsed.truncated
+            );
+            for frame in &parsed.frames {
+                match frame {
+                    phasecompass::wire::Frame::Known(message) => println!("kind={} message={message:?}", frame.kind()),
+                    phasecompass::wire::Frame::Ignored(raw) => {
+                        println!("kind=0x{:02x} ignored bytes={} crc={:08x}", raw.kind(), raw.bytes.len(), raw.stored_crc())
+                    }
+                }
+            }
         }
         "migrate-v1" => {
             let input = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));

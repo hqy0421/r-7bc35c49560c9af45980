@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::servo::{AdjustmentKind, Estimate, ServoDecision};
 use crate::types::{ClockDomain, ExchangeKey, LockState, SampleDisposition, SourceId, Timestamp};
 use crate::wire::crc32;
+use crate::wire::{decode_stream, Frame, RawFrame};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,12 @@ const FILE_MAGIC: [u8; 8] = *b"PCCAP\0\0\0";
 const RECORD_MAGIC: [u8; 4] = *b"PCRD";
 const FILE_HEADER_LEN: u64 = 16;
 const RECORD_HEADER_LEN: usize = 16;
+
+/// Trace event kinds 1..=6 are the v2 records every implementation understands.
+const WIRE_FRAME_KIND: u8 = 7;
+/// Future record kinds set the high bit so older readers can skip them by the
+/// record length and continue; unknown kinds without it fail the whole trace.
+const IGNORABLE_EVENT_BASE: u8 = 0x80;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TraceVersion { V1, V2 }
@@ -32,6 +39,13 @@ pub enum TraceEvent {
     Estimate(Estimate),
     Clock(ClockEvidence),
     Marker { code: u16, at_ns: i64, detail: String },
+    /// A captured on-wire frame retained byte-for-byte, CRC included. Both
+    /// modelled messages and extension frames an old program would skip are
+    /// stored this way so replay sees exactly what was on the wire.
+    WireFrame(RawFrame),
+    /// A record kind this build does not model, kept verbatim (kind byte plus
+    /// payload) for newer programs to re-read.
+    Opaque { kind: u8, bytes: Vec<u8> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +101,63 @@ impl TraceWriter {
     }
 
     pub fn path(&self) -> &Path { &self.path }
+
+    /// Capture a concatenated wire stream into length-delimited records.
+    ///
+    /// Every frame, including ignorable extension frames, is stored as a
+    /// [`TraceEvent::WireFrame`] record holding the exact raw bytes and CRC.
+    /// A critical unknown kind, over-long frame or checksum failure aborts the
+    /// whole capture; a partial trailing frame is reported and excluded rather
+    /// than persisted.
+    pub fn append_wire_stream(&mut self, stream: &[u8]) -> Result<WireCaptureReport> {
+        if self.version != TraceVersion::V2 {
+            return Err(Error::InvalidData("wire frame capture requires a v2 trace".into()));
+        }
+        let parsed = decode_stream(stream)?;
+        let mut captured = 0usize;
+        let mut known = 0usize;
+        let mut ignored = 0usize;
+        for frame in &parsed.frames {
+            let raw = match frame {
+                Frame::Known(message) => RawFrame::from_bytes(crate::wire::encode(message))?,
+                Frame::Ignored(raw) => raw.clone(),
+            };
+            self.append(&TraceEvent::WireFrame(raw))?;
+            captured += 1;
+            match frame { Frame::Known(_) => known += 1, Frame::Ignored(_) => ignored += 1 }
+        }
+        Ok(WireCaptureReport {
+            captured,
+            known_frames: known,
+            extension_frames: ignored,
+            valid_bytes: parsed.valid_bytes as u64,
+            truncated: parsed.truncated,
+        })
+    }
+}
+
+/// Summary of capturing one wire stream into trace records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WireCaptureReport {
+    pub captured: usize,
+    pub known_frames: usize,
+    pub extension_frames: usize,
+    pub valid_bytes: u64,
+    pub truncated: bool,
+}
+
+/// Reconstruct the captured wire stream by concatenating every
+/// [`TraceEvent::WireFrame`] record in order. The bytes are the original frames
+/// with their CRCs, so the result can be re-walked with
+/// [`crate::wire::decode_stream`].
+pub fn replay_wire_bytes(records: &[TraceRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for record in records {
+        if let TraceEvent::WireFrame(raw) = &record.event {
+            out.extend_from_slice(&raw.bytes);
+        }
+    }
+    out
 }
 
 pub struct TraceReader {
@@ -251,6 +322,19 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
             out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
             out.extend_from_slice(bytes);
         }
+        TraceEvent::WireFrame(raw) => {
+            if version == TraceVersion::V1 { return Err(Error::InvalidData("v1 cannot store wire frames".into())); }
+            out.push(WIRE_FRAME_KIND);
+            out.extend_from_slice(&raw.bytes);
+        }
+        TraceEvent::Opaque { kind, bytes } => {
+            if version == TraceVersion::V1 { return Err(Error::InvalidData("v1 cannot store opaque records".into())); }
+            if !is_ignorable_event_kind(*kind) {
+                return Err(Error::InvalidData("opaque record kind must set the ignorable bit".into()));
+            }
+            out.push(*kind);
+            out.extend_from_slice(bytes);
+        }
     }
     Ok(out)
 }
@@ -303,8 +387,26 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
             let detail = String::from_utf8(cursor.bytes(length)?.to_vec()).map_err(|_| Error::InvalidData("marker utf8".into()))?;
             Ok(TraceEvent::Marker { code, at_ns, detail })
         }
-        _ => Err(Error::InvalidData(format!("unknown trace event {kind}"))),
+        WIRE_FRAME_KIND => {
+            if version == TraceVersion::V1 {
+                return Err(Error::InvalidData("v1 trace contains a v2 wire frame record".into()));
+            }
+            // Validate the retained frame structurally; its CRC is re-checked.
+            let raw = RawFrame::from_bytes(cursor.remaining()?.to_vec())?;
+            Ok(TraceEvent::WireFrame(raw))
+        }
+        kind if is_ignorable_event_kind(kind) => {
+            if version == TraceVersion::V1 {
+                return Err(Error::InvalidData(format!("unknown trace event {kind}")));
+            }
+            Ok(TraceEvent::Opaque { kind, bytes: cursor.remaining()?.to_vec() })
+        }
+        kind => Err(Error::InvalidData(format!("unknown trace event {kind}"))),
     }
+}
+
+const fn is_ignorable_event_kind(kind: u8) -> bool {
+    kind >= IGNORABLE_EVENT_BASE
 }
 
 fn put_optional_source(out: &mut Vec<u8>, source: Option<SourceId>) {
@@ -335,6 +437,11 @@ impl<'a> Cursor<'a> {
         let bytes = &self.input[self.position..end]; self.position = end; Ok(bytes)
     }
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> { Ok(self.bytes(N)?.try_into().unwrap()) }
+    fn remaining(&mut self) -> Result<&'a [u8]> {
+        let bytes = &self.input[self.position..];
+        self.position = self.input.len();
+        Ok(bytes)
+    }
     fn u8(&mut self) -> Result<u8> { Ok(self.array::<1>()?[0]) }
     fn u16(&mut self) -> Result<u16> { Ok(u16::from_be_bytes(self.array()?)) }
     fn u64(&mut self) -> Result<u64> { Ok(u64::from_be_bytes(self.array()?)) }
@@ -397,5 +504,145 @@ mod tests {
         assert_eq!(migrated.key.source, SourceId::from_u64(99));
         assert_eq!(migrated.t1_master_send, 1);
         let _ = std::fs::remove_file(input); let _ = std::fs::remove_file(output);
+    }
+
+    fn sync_stream_with_extension() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use crate::wire::{encode, encode_extension, Header, Message};
+        let header = Header { domain: 7, sequence: 1, source: SourceId::from_u64(9), flags: 1, correction_nanos: 0 };
+        let sync_a = encode(&Message::Sync { header, origin: None });
+        let extension = encode_extension(0x95, &header, &[1, 2, 3, 4]).unwrap();
+        let sync_b = encode(&Message::Sync { header: Header { sequence: 2, ..header }, origin: None });
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&sync_a);
+        stream.extend_from_slice(&extension);
+        stream.extend_from_slice(&sync_b);
+        (stream, extension, sync_b)
+    }
+
+    #[test]
+    fn wire_stream_capture_preserves_extension_bytes_and_replays_verbatim() {
+        use crate::wire::decode_stream;
+        let path = temp_path("wire");
+        let (stream, extension, _) = sync_stream_with_extension();
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        let report = writer.append_wire_stream(&stream).unwrap();
+        writer.flush_durable().unwrap();
+        assert_eq!(report.captured, 3);
+        assert_eq!(report.known_frames, 2);
+        assert_eq!(report.extension_frames, 1);
+        assert!(!report.truncated);
+        assert_eq!(report.valid_bytes, stream.len() as u64);
+
+        let records = TraceReader::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(records.len(), 3);
+        let TraceEvent::WireFrame(raw) = &records[1].event else { panic!("middle frame must be retained raw") };
+        assert_eq!(raw.bytes, extension);
+        raw.verify_crc().unwrap();
+
+        // Replay rebuilds the exact original stream, extensions and CRCs intact.
+        let rebuilt = replay_wire_bytes(&records);
+        assert_eq!(rebuilt, stream);
+        let reparsed = decode_stream(&rebuilt).unwrap();
+        assert_eq!(reparsed.known_messages().count(), 2);
+        assert_eq!(reparsed.frames[1].raw().unwrap().bytes, extension);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn truncated_stream_captures_only_the_last_valid_boundary() {
+        let path = temp_path("wire-trunc");
+        let (mut stream, _, _) = sync_stream_with_extension();
+        stream.extend_from_slice(&[0x50, 0x43, 0x50, 0x32, 0x96, 0x00]);
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        let report = writer.append_wire_stream(&stream).unwrap();
+        writer.flush_durable().unwrap();
+        assert!(report.truncated);
+        assert_eq!(report.captured, 3);
+        assert_eq!(report.valid_bytes as usize, stream.len() - 6);
+        let records = TraceReader::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(records.len(), 3);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn capture_rejects_critical_unknown_kind_and_bad_crc() {
+        use crate::wire::{crc32, encode_extension};
+        use crate::wire::{Header, HEADER_LEN};
+        let header = Header { domain: 7, sequence: 1, source: SourceId::from_u64(9), flags: 1, correction_nanos: 0 };
+
+        // Valid framing and CRC, only the kind policy (0x07 has no ignorable bit).
+        let path = temp_path("wire-critical");
+        let mut critical = encode_extension(0x87, &header, &[1, 2]).unwrap();
+        critical[4] = 0x07;
+        let checksum = crc32(&critical[..critical.len() - 4]);
+        let tail = critical.len() - 4;
+        critical[tail..].copy_from_slice(&checksum.to_be_bytes());
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        assert!(matches!(writer.append_wire_stream(&critical), Err(Error::InvalidFrame(_))));
+        let _ = std::fs::remove_file(path);
+
+        // A length field claiming more than MAX_FRAME fails even on a tail.
+        let path = temp_path("wire-overlong");
+        let mut overlong = encode_extension(0x80, &header, &[1]).unwrap();
+        overlong[28..32].copy_from_slice(&(512u32).to_be_bytes());
+        let checksum = crc32(&overlong[..overlong.len() - 4]);
+        let tail = overlong.len() - 4;
+        overlong[tail..].copy_from_slice(&checksum.to_be_bytes());
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        assert!(matches!(writer.append_wire_stream(&overlong), Err(Error::InvalidFrame(_))));
+        let _ = std::fs::remove_file(path);
+
+        // CRC damage on a complete extension frame is a hard failure.
+        let path = temp_path("wire-crc");
+        let mut damaged = encode_extension(0x93, &header, &[9]).unwrap();
+        let flip = HEADER_LEN;
+        damaged[flip] ^= 0x04;
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        assert!(matches!(writer.append_wire_stream(&damaged), Err(Error::Checksum { .. })));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn opaque_ignorable_record_is_skipped_but_kept_for_reread() {
+        let path = temp_path("opaque");
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        writer.append(&TraceEvent::Marker { code: 1, at_ns: 2, detail: "before".into() }).unwrap();
+        writer.append(&TraceEvent::Opaque { kind: 0x88, bytes: vec![7, 8, 9] }).unwrap();
+        writer.append(&TraceEvent::Marker { code: 3, at_ns: 4, detail: "after".into() }).unwrap();
+        writer.flush_durable().unwrap();
+        let records = TraceReader::open(&path).unwrap().read_all().unwrap();
+        assert!(matches!(records[1].event, TraceEvent::Opaque { kind: 0x88, .. }));
+        assert!(matches!(records[2].event, TraceEvent::Marker { .. }));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn unknown_critical_record_kind_fails_the_trace() {
+        let path = temp_path("opaque-critical");
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        writer.append(&TraceEvent::Marker { code: 1, at_ns: 2, detail: "x".into() }).unwrap();
+        // A hand-built record with kind 9 (no ignorable bit) must not be skipped.
+        let payload = [9u8, 0xaa, 0xbb];
+        let checksum = crc32(&payload);
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&RECORD_MAGIC).unwrap();
+        file.write_all(&1u64.to_be_bytes()).unwrap();
+        file.write_all(&(payload.len() as u32).to_be_bytes()).unwrap();
+        file.write_all(&payload).unwrap();
+        file.write_all(&checksum.to_be_bytes()).unwrap();
+        drop(file);
+        let error = TraceReader::open(&path).unwrap().read_all().unwrap_err();
+        assert!(matches!(error, Error::InvalidData(_)));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn v1_trace_rejects_wire_frame_capture() {
+        let path = temp_path("wire-v1");
+        let mut writer = TraceWriter::create(&path, TraceVersion::V1).unwrap();
+        let (stream, _, _) = sync_stream_with_extension();
+        assert!(matches!(writer.append_wire_stream(&stream), Err(Error::InvalidData(_))));
+        let _ = std::fs::remove_file(path);
     }
 }

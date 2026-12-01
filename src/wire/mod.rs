@@ -7,6 +7,22 @@ pub const MAGIC: [u8; 4] = *b"PCP2";
 pub const HEADER_LEN: usize = 32;
 pub const MAX_FRAME: usize = 512;
 
+/// Kinds 1..=6 are the v2 messages understood by every implementation.
+pub const KNOWN_KIND_MIN: u8 = 1;
+pub const KNOWN_KIND_MAX: u8 = 6;
+/// Extension frames set the high bit: an implementation that does not know the
+/// kind may skip the frame using its length field and keep parsing the stream.
+/// Unknown kinds without this bit are critical and fail the whole segment.
+pub const IGNORABLE_KIND_BASE: u8 = 0x80;
+
+pub const fn is_known_kind(kind: u8) -> bool {
+    kind >= KNOWN_KIND_MIN && kind <= KNOWN_KIND_MAX
+}
+
+pub const fn is_ignorable_kind(kind: u8) -> bool {
+    kind >= IGNORABLE_KIND_BASE
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
     pub domain: u8,
@@ -183,6 +199,201 @@ pub fn decode(frame: &[u8]) -> Result<Message> {
     }
 }
 
+/// A frame whose kind this build does not model.
+///
+/// The entire original frame is retained verbatim, magic header, payload and
+/// trailing CRC included, so a newer program can re-read it later without any
+/// loss of information.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawFrame {
+    pub bytes: Vec<u8>,
+}
+
+impl RawFrame {
+    /// Validate a complete frame (magic, declared length and CRC) without
+    /// requiring its kind to be known.
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        let bytes = bytes.into();
+        if bytes.len() < HEADER_LEN + 4 {
+            return Err(Error::InvalidFrame("short frame"));
+        }
+        if bytes[0..4] != MAGIC {
+            return Err(Error::InvalidFrame("bad magic"));
+        }
+        let payload_len = u32::from_be_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let body_end = HEADER_LEN
+            .checked_add(payload_len)
+            .ok_or(Error::InvalidFrame("payload length overflow"))?;
+        let frame_len = body_end
+            .checked_add(4)
+            .ok_or(Error::InvalidFrame("frame length overflow"))?;
+        if frame_len > MAX_FRAME {
+            return Err(Error::InvalidFrame("frame length exceeds bound"));
+        }
+        if frame_len != bytes.len() {
+            return Err(Error::InvalidFrame("payload length mismatch"));
+        }
+        let expected = u32::from_be_bytes(bytes[body_end..].try_into().unwrap());
+        let actual = crc32(&bytes[..body_end]);
+        if expected != actual {
+            return Err(Error::Checksum { expected, actual });
+        }
+        Ok(Self { bytes })
+    }
+
+    pub fn kind(&self) -> u8 { self.bytes[4] }
+    pub fn stored_crc(&self) -> u32 {
+        u32::from_be_bytes(self.bytes[self.bytes.len() - 4..].try_into().unwrap())
+    }
+    pub fn payload_len(&self) -> usize {
+        u32::from_be_bytes(self.bytes[28..32].try_into().unwrap()) as usize
+    }
+    pub fn payload(&self) -> &[u8] { &self.bytes[HEADER_LEN..self.bytes.len() - 4] }
+
+    /// Re-run the CRC check against the retained raw bytes.
+    pub fn verify_crc(&self) -> Result<()> {
+        let body_end = self.bytes.len() - 4;
+        let expected = self.stored_crc();
+        let actual = crc32(&self.bytes[..body_end]);
+        if expected == actual { Ok(()) } else { Err(Error::Checksum { expected, actual }) }
+    }
+}
+
+/// Either a modelled v2 [`Message`] or an explicitly ignorable extension frame
+/// whose raw bytes must be preserved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Frame {
+    Known(Message),
+    Ignored(RawFrame),
+}
+
+impl Frame {
+    pub fn kind(&self) -> u8 {
+        match self {
+            Self::Known(message) => message.kind(),
+            Self::Ignored(raw) => raw.kind(),
+        }
+    }
+
+    pub fn message(&self) -> Option<&Message> {
+        match self { Self::Known(message) => Some(message), Self::Ignored(_) => None }
+    }
+
+    pub fn raw(&self) -> Option<&RawFrame> {
+        match self { Self::Known(_) => None, Self::Ignored(raw) => Some(raw) }
+    }
+}
+
+/// Outcome of walking a concatenated frame stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrameStream {
+    pub frames: Vec<Frame>,
+    /// Number of bytes consumed through the end of the last complete frame.
+    pub valid_bytes: usize,
+    /// True when trailing bytes do not form a complete frame; parsing stopped
+    /// at the last valid boundary instead of failing.
+    pub truncated: bool,
+}
+
+impl FrameStream {
+    pub fn known_messages(&self) -> impl Iterator<Item = &Message> {
+        self.frames.iter().filter_map(Frame::message)
+    }
+}
+
+/// Length-delimited parse of a stream containing known v2 messages interleaved
+/// with extension frames.
+///
+/// * Every frame's magic, declared length and CRC are validated; the check
+///   covers extension frames too.
+/// * An unknown kind with the high bit set ([`is_ignorable_kind`]) is skipped by
+///   length and returned as [`Frame::Ignored`] with its raw bytes and CRC.
+/// * An unknown kind without the high bit, a bad magic, a CRC failure on a
+///   complete frame, or a declared length outside [`MAX_FRAME`] fails the whole
+///   segment.
+/// * A frame cut off by the end of the input ends the stream at the last valid
+///   boundary and reports [`FrameStream::truncated`].
+pub fn decode_stream(input: &[u8]) -> Result<FrameStream> {
+    let mut frames = Vec::new();
+    let mut offset = 0usize;
+    let mut truncated = false;
+    while offset < input.len() {
+        // A partial header (or a header without its CRC) can only be a tail.
+        if input.len() - offset < HEADER_LEN + 4 {
+            truncated = true;
+            break;
+        }
+        if input[offset..offset + 4] != MAGIC {
+            return Err(Error::InvalidFrame("bad magic in frame stream"));
+        }
+        let payload_len =
+            u32::from_be_bytes(input[offset + 28..offset + 32].try_into().unwrap()) as usize;
+        let body_end = offset
+            .checked_add(HEADER_LEN)
+            .and_then(|value| value.checked_add(payload_len))
+            .ok_or(Error::InvalidFrame("payload length overflow"))?;
+        let frame_end = body_end
+            .checked_add(4)
+            .ok_or(Error::InvalidFrame("frame length overflow"))?;
+        if frame_end - offset > MAX_FRAME {
+            return Err(Error::InvalidFrame("frame length exceeds bound"));
+        }
+        if frame_end > input.len() {
+            // Declared frame runs past the available bytes: a truncated tail.
+            truncated = true;
+            break;
+        }
+        let frame_bytes = &input[offset..frame_end];
+        let expected = u32::from_be_bytes(frame_bytes[body_end - offset..].try_into().unwrap());
+        let actual = crc32(&frame_bytes[..body_end - offset]);
+        if expected != actual {
+            return Err(Error::Checksum { expected, actual });
+        }
+        let kind = frame_bytes[4];
+        if is_known_kind(kind) {
+            frames.push(Frame::Known(decode(frame_bytes)?));
+        } else if is_ignorable_kind(kind) {
+            frames.push(Frame::Ignored(RawFrame { bytes: frame_bytes.to_vec() }));
+        } else {
+            return Err(Error::InvalidFrame("critical unknown message kind"));
+        }
+        offset = frame_end;
+    }
+    Ok(FrameStream { frames, valid_bytes: offset, truncated })
+}
+
+/// Build an extension frame using the same 32-byte header layout and CRC32 as
+/// v2 messages, so older programs can length-skip it without understanding the
+/// kind or payload.
+///
+/// The kind must be unknown to this build and carry the ignorable high bit; the
+/// payload must keep the complete frame at or below [`MAX_FRAME`].
+pub fn encode_extension(kind: u8, header: &Header, payload: &[u8]) -> Result<Vec<u8>> {
+    if is_known_kind(kind) {
+        return Err(Error::InvalidFrame("extension kind collides with known message"));
+    }
+    if !is_ignorable_kind(kind) {
+        return Err(Error::InvalidFrame("extension kind must set the ignorable bit"));
+    }
+    if HEADER_LEN + payload.len() + 4 > MAX_FRAME {
+        return Err(Error::InvalidFrame("extension frame length exceeds bound"));
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + 4);
+    out.extend_from_slice(&MAGIC);
+    out.push(kind);
+    out.push(header.domain);
+    out.extend_from_slice(&header.sequence.to_be_bytes());
+    out.extend_from_slice(&header.source.0);
+    out.push(header.flags);
+    out.extend_from_slice(&[0; 3]);
+    out.extend_from_slice(&header.correction_nanos.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    let checksum = crc32(&out);
+    out.extend_from_slice(&checksum.to_be_bytes());
+    Ok(out)
+}
+
 fn put_timestamp(out: &mut Vec<u8>, timestamp: Timestamp) {
     out.push(timestamp.domain as u8);
     out.extend_from_slice(&timestamp.nanos.to_be_bytes());
@@ -259,5 +470,143 @@ mod tests {
         let mut frame = encode(&Message::Sync { header: header(), origin: None });
         frame[8] ^= 0x20;
         assert!(matches!(decode(&frame), Err(Error::Checksum { .. })));
+    }
+
+    #[test]
+    fn known_frame_bytes_are_frozen() {
+        // The v2 encoding and CRC of a known frame must never change.
+        let frame = encode(&Message::Sync { header: header(), origin: None });
+        let expected: Vec<u8> = vec![
+            0x50, 0x43, 0x50, 0x32, 0x02, 0x07, 0x00, 0x2a,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09,
+            0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b,
+            0x00, 0x00, 0x00, 0x01, 0x00,
+            0xc7, 0x59, 0x3a, 0xff,
+        ];
+        assert_eq!(frame, expected);
+        assert_eq!(frame.len(), HEADER_LEN + 1 + 4);
+    }
+
+    #[test]
+    fn extension_frames_are_skipped_between_known_syncs() {
+        let sync_a = encode(&Message::Sync { header: header(), origin: None });
+        let extension = encode_extension(0x90, &header(), &[0xaa, 0xbb, 0xcc]).unwrap();
+        let sync_b = encode(&Message::Sync {
+            header: Header { sequence: 43, ..header() },
+            origin: Some(Timestamp::new(ClockDomain::Simulated, 777)),
+        });
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&sync_a);
+        stream.extend_from_slice(&extension);
+        stream.extend_from_slice(&sync_b);
+
+        let parsed = decode_stream(&stream).unwrap();
+        assert!(!parsed.truncated);
+        assert_eq!(parsed.valid_bytes, stream.len());
+        assert_eq!(parsed.frames.len(), 3);
+        assert!(matches!(parsed.frames[0], Frame::Known(_)));
+        let Frame::Ignored(raw) = &parsed.frames[1] else { panic!("extension must be ignored") };
+        // Raw bytes and the original CRC are retained verbatim.
+        assert_eq!(raw.bytes, extension);
+        assert_eq!(raw.kind(), 0x90);
+        assert_eq!(raw.payload(), &[0xaa, 0xbb, 0xcc]);
+        assert_eq!(raw.stored_crc(), 0x1275_3585);
+        raw.verify_crc().unwrap();
+        assert!(matches!(parsed.frames[2], Frame::Known(Message::Sync { .. })));
+        assert_eq!(parsed.known_messages().count(), 2);
+    }
+
+    #[test]
+    fn unknown_kind_without_ignorable_bit_fails_the_whole_stream() {
+        let sync = encode(&Message::Sync { header: header(), origin: None });
+        // kind 7 is reserved-critical: same framing, but it must not be skipped.
+        let critical = encode_extension(0x07, &header(), &[1, 2]).unwrap_err();
+        assert!(matches!(critical, Error::InvalidFrame(_)));
+        let mut frame = encode_extension(0x87, &header(), &[1, 2]).unwrap();
+        frame[4] = 0x07;
+        // Recompute so the CRC is valid and only the kind policy can reject it.
+        let checksum = crc32(&frame[..frame.len() - 4]);
+        let tail = frame.len() - 4;
+        frame[tail..].copy_from_slice(&checksum.to_be_bytes());
+        let mut stream = sync.clone();
+        stream.extend_from_slice(&frame);
+        stream.extend_from_slice(&sync);
+        let error = decode_stream(&stream).unwrap_err();
+        assert!(matches!(error, Error::InvalidFrame(_)));
+    }
+
+    #[test]
+    fn declared_length_outside_bound_fails() {
+        let mut frame = encode_extension(0x80, &header(), &[1]).unwrap();
+        frame[28..32].copy_from_slice(&(MAX_FRAME as u32).to_be_bytes());
+        let checksum = crc32(&frame[..frame.len() - 4]);
+        let tail = frame.len() - 4;
+        frame[tail..].copy_from_slice(&checksum.to_be_bytes());
+        assert!(matches!(decode_stream(&frame), Err(Error::InvalidFrame(_))));
+    }
+
+    #[test]
+    fn truncated_extension_stops_at_last_valid_boundary() {
+        let sync = encode(&Message::Sync { header: header(), origin: None });
+        let extension = encode_extension(0x91, &header(), &[1, 2, 3, 4]).unwrap();
+        for cut in [1, HEADER_LEN, HEADER_LEN + 2, extension.len() - 1] {
+            let mut stream = sync.clone();
+            stream.extend_from_slice(&extension[..cut]);
+            let parsed = decode_stream(&stream).unwrap();
+            assert!(parsed.truncated);
+            assert_eq!(parsed.valid_bytes, sync.len());
+            assert_eq!(parsed.frames.len(), 1);
+            assert!(matches!(parsed.frames[0], Frame::Known(_)));
+        }
+    }
+
+    #[test]
+    fn bad_crc_on_complete_extension_fails_instead_of_skipping() {
+        let sync = encode(&Message::Sync { header: header(), origin: None });
+        let mut extension = encode_extension(0x92, &header(), &[9]).unwrap();
+        let last = extension.len() - 1;
+        extension[last] ^= 0x01;
+        let mut stream = sync;
+        stream.extend_from_slice(&extension);
+        assert!(matches!(decode_stream(&stream), Err(Error::Checksum { .. })));
+    }
+
+    #[test]
+    fn desync_is_a_hard_failure() {
+        let sync = encode(&Message::Sync { header: header(), origin: None });
+        // A full header's worth of garbage is not a partial tail: the lost
+        // resynchronisation point must fail rather than be silently dropped.
+        let mut stream = sync.clone();
+        stream.extend_from_slice(b"XXXXyyyyzzzz000011112222333344445555");
+        assert!(matches!(decode_stream(&stream), Err(Error::InvalidFrame(_))));
+
+        // Fewer than header+CRC bytes after the last frame is still a truncation.
+        let mut short = sync;
+        short.extend_from_slice(b"XXXX");
+        let parsed = decode_stream(&short).unwrap();
+        assert!(parsed.truncated);
+        assert_eq!(parsed.valid_bytes, 37);
+    }
+
+    #[test]
+    fn raw_frame_round_trips_and_rejects_damage() {
+        let extension = encode_extension(0xab, &header(), &[0x0f, 0xf0]).unwrap();
+        let raw = RawFrame::from_bytes(extension.clone()).unwrap();
+        assert_eq!(raw.kind(), 0xab);
+        assert_eq!(raw.payload_len(), 2);
+        assert_eq!(Frame::Ignored(raw.clone()).kind(), 0xab);
+        assert!(Frame::Ignored(raw).raw().is_some());
+        let mut damaged = extension;
+        damaged[10] ^= 0x80;
+        assert!(matches!(RawFrame::from_bytes(damaged), Err(Error::Checksum { .. })));
+    }
+
+    #[test]
+    fn empty_stream_is_valid_and_not_truncated() {
+        let parsed = decode_stream(&[]).unwrap();
+        assert_eq!(parsed.frames.len(), 0);
+        assert_eq!(parsed.valid_bytes, 0);
+        assert!(!parsed.truncated);
     }
 }
