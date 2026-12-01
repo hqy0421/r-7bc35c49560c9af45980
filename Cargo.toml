@@ -1,0 +1,23 @@
+[package]
+name = "phasecompass"
+version = "0.1.0"
+edition = "2021"
+description = "PTP-style clock discipline laboratory for loopback networks"
+license = "Apache-2.0"
+
+[lib]
+name = "phasecompass"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phasecompass-lab"
+path = "src/bin/phasecompass_lab.rs"
+
+[[bin]]
+name = "phasecompass-udp"
+path = "src/bin/phasecompass_udp.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
